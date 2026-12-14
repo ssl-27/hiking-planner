@@ -1,0 +1,54 @@
+name: Deploy Static App to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install GDAL & Python Geospatial Dependencies (if data/ not committed)
+        run: |
+          if [ ! -f public/data/ib20000.pmtiles ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq gdal-bin python3-gdal python3-pyproj python3-shapely python3-pil python3-numpy unzip curl
+            pip install --break-system-packages pmtiles
+            python3 scripts/download_and_build.py
+          fi
+
+      - name: Install & Build Frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
