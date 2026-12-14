@@ -243,6 +243,30 @@ export async function fetchHkoDayInfo(
     }
   }
 
+  // Offline / local bundled official HKO tables fallback (public/data/hko_tables.json)
+  if (!sunrise || !moonrise || !tideSummary) {
+    const localBundle = await loadLocalHkoTables();
+    if (localBundle) {
+      const srsEntry = localBundle.srs?.[dateIso];
+      if (srsEntry) {
+        sunrise = sunrise || srsEntry[0] || '';
+        sunset = sunset || srsEntry[1] || '';
+        gotHko = true;
+      }
+      const mrsEntry = localBundle.mrs?.[dateIso];
+      if (mrsEntry) {
+        moonrise = moonrise || mrsEntry[0] || '';
+        moonset = moonset || mrsEntry[1] || '';
+        gotHko = true;
+      }
+      const hltEntry = localBundle.hlt?.[station.code]?.[dateIso];
+      if (hltEntry && !tideSummary) {
+        tideSummary = `${station.nameTc}: ${hltEntry}`;
+        gotHko = true;
+      }
+    }
+  }
+
   if (!sunrise || !sunset) {
     const astro = computeAstronomicalSunHk(year, month, day);
     sunrise = sunrise || astro.sunrise;
@@ -260,4 +284,27 @@ export async function fetchHkoDayInfo(
     forecast,
     source: gotHko ? 'hko' : 'astronomical-fallback',
   };
+}
+
+interface BundledHkoTables {
+  srs?: Record<string, [string, string]>;
+  mrs?: Record<string, [string, string]>;
+  hlt?: Record<string, Record<string, string>>;
+}
+
+let cachedHkoBundle: BundledHkoTables | null | undefined;
+async function loadLocalHkoTables(): Promise<BundledHkoTables | null> {
+  if (cachedHkoBundle !== undefined) return cachedHkoBundle;
+  try {
+    const res = await fetch('./data/hko_tables.json');
+    if (!res.ok) {
+      cachedHkoBundle = null;
+      return null;
+    }
+    cachedHkoBundle = (await res.json()) as BundledHkoTables;
+    return cachedHkoBundle;
+  } catch {
+    cachedHkoBundle = null;
+    return null;
+  }
 }

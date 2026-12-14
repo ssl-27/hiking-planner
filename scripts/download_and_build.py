@@ -79,6 +79,8 @@ def main():
 
     build_script = os.path.join(os.path.dirname(__file__), "build_hksar_data.py")
     subprocess.run([sys.executable, build_script], check=True)
+    hko_script = os.path.join(os.path.dirname(__file__), "fetch_hko_tables.py")
+    subprocess.run([sys.executable, hko_script], check=True)
 
 
 if __name__ == "__main__":

@@ -249,10 +249,20 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'top-right');
     map.addControl(new maplibregl.ScaleControl({ maxWidth: 140, unit: 'metric' }), 'bottom-right');
 
-    map.on('load', () => {
-      setMapReady(true);
-      updateGridOverlay(map, true);
-    });
+    const markReady = () => {
+      if (map.getSource('route-legs')) {
+        setMapReady(true);
+        updateGridOverlay(map, true);
+      }
+    };
+
+    map.on('style.load', markReady);
+    map.on('load', markReady);
+    map.on('idle', markReady);
+    if (map.isStyleLoaded() || map.getSource('route-legs')) {
+      markReady();
+    }
+    const readyTimer = window.setTimeout(markReady, 150);
 
     map.on('mousemove', (ev: maplibregl.MapMouseEvent) => {
       const { lng, lat } = ev.lngLat;
@@ -295,6 +305,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     mapRef.current = map;
 
     return () => {
+      window.clearTimeout(readyTimer);
       map.remove();
       mapRef.current = null;
     };
@@ -339,7 +350,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   // Render draggable Checkpoint & Waypoint markers
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map) return;
 
     cpMarkersRef.current.forEach((m) => m.remove());
     cpMarkersRef.current = [];
@@ -414,14 +425,34 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !flyToTarget) return;
+    if (!map || !flyToTarget) return;
     map.flyTo({ center: [flyToTarget.lng, flyToTarget.lat], zoom: Math.max(map.getZoom(), 14.3) });
   }, [mapReady, flyToTarget]);
 
   const handleJumpMgrs = (e: React.FormEvent) => {
     e.preventDefault();
-    const coords = mgrsToLngLat(jumpZone, jumpDigits);
-    if (coords && mapRef.current) {
+    const inHk = (pt: [number, number] | null): pt is [number, number] =>
+      Boolean(
+        pt &&
+          pt[0] >= HK_BOUNDS_WGS84[0][0] - 0.03 &&
+          pt[0] <= HK_BOUNDS_WGS84[1][0] + 0.03 &&
+          pt[1] >= HK_BOUNDS_WGS84[0][1] - 0.03 &&
+          pt[1] <= HK_BOUNDS_WGS84[1][1] + 0.03
+      );
+
+    let coords = mgrsToLngLat(jumpZone, jumpDigits);
+    if (!inHk(coords)) {
+      // Check if user selected 50QJK for a 50QKK coordinate (common in central/eastern NT) or 49QGE vs 49QHE
+      for (const altZone of HK_MGRS_ZONES) {
+        const cand = mgrsToLngLat(altZone, jumpDigits);
+        if (inHk(cand)) {
+          setJumpZone(altZone);
+          coords = cand;
+          break;
+        }
+      }
+    }
+    if (inHk(coords) && mapRef.current) {
       mapRef.current.flyTo({ center: coords, zoom: 14.6 });
     }
   };

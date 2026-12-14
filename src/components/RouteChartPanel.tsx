@@ -585,7 +585,7 @@ export const RouteChartPanel: React.FC<RouteChartPanelProps> = ({
       {/* === Orange Footer: 行程指標 & HKO Astronomical / Tide Auto-Fill === */}
       <div className="rc-footer-row">
         <table className="rc-orange-table" aria-label="尼斯美行程指標">
-          <thead>
+          <tbody>
             <tr>
               <th rowSpan={2}>
                 行程
@@ -608,8 +608,6 @@ export const RouteChartPanel: React.FC<RouteChartPanelProps> = ({
                 (km/hr)
               </th>
             </tr>
-          </thead>
-          <tbody>
             <tr style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>
               <td>{summary.ascentRateMPerHr}</td>
               <td>{summary.descentRateMPerHr}</td>
