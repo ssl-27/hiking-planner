@@ -30,13 +30,13 @@ jobs:
           node-version: 22
           cache: "npm"
 
-      - name: Install GDAL & Python Geospatial Dependencies (if data/ not committed)
+      - name: Install GDAL & Build HKSAR Open Data Tiles
         run: |
           if [ ! -f public/data/ib20000.pmtiles ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq gdal-bin python3-gdal python3-pyproj python3-shapely python3-pil python3-numpy unzip curl
-            pip install --break-system-packages pmtiles
-            python3 scripts/download_and_build.py
+            sudo apt-get install -y -qq gdal-bin python3-gdal python3-pyproj python3-shapely python3-pil python3-numpy python3-pip unzip curl
+            /usr/bin/python3 -m pip install --target /tmp/py_pkgs pmtiles
+            PYTHONPATH=/tmp/py_pkgs /usr/bin/python3 scripts/download_and_build.py
           fi
 
       - name: Install & Build Frontend

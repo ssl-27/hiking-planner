@@ -16,7 +16,10 @@ def curl_download(url: str, dest: str):
     if os.path.exists(dest) and os.path.getsize(dest) > 100000:
         return
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    subprocess.run(["curl", "-4skL", "--retry", "3", url, "-o", dest], check=True)
+    subprocess.run(
+        ["curl", "-4skL", "--retry", "5", "--retry-delay", "2", "--retry-all-errors", url, "-o", dest],
+        check=True,
+    )
 
 
 def main():
@@ -44,7 +47,7 @@ def main():
         ),
     ]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
         list(ex.map(lambda item: curl_download(item[0], item[1]), core_downloads))
 
     subprocess.run(["unzip", "-q", "-o", os.path.join(RAW_DIR, "Whole_HK_DTM_5m.zip"), "-d", os.path.join(RAW_DIR, "dtm")], check=True)
@@ -61,7 +64,7 @@ def main():
         curl_download(url, zpath)
         subprocess.run(["unzip", "-q", "-o", zpath, "-d", os.path.join(RAW_DIR, "tiff")], check=True)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         list(ex.map(dl_sheet, range(1, 19)))
 
     # Locate unzipped .gdb directory dynamically if dated folder differs
