@@ -82,6 +82,10 @@ class HksarSpatialEngine {
   // Unified in-memory spatial data across loaded 4km x 4km shards
   private nodes = new Map<string, [number, number]>();
   private edges: RawShardEdge[] = [];
+  private virtualEdgeFlags: boolean[] = [];
+  private segGrid = new Map<string, Array<{ edgeIdx: number; segIdx: number }>>();
+  private bridgedDeadEnds = new Set<string>();
+  private lastBridgedShardCount = 0;
   private edgeDedup = new Set<string>();
   private adj = new Map<string, GraphAdjEntry[]>();
 
@@ -120,7 +124,7 @@ class HksarSpatialEngine {
 
   async ensureBboxLoaded(minE: number, minN: number, maxE: number, maxN: number): Promise<void> {
     await this.ensureIndex();
-    const pad = 1800; // 1.8 km padding around bounding box for detour routing
+    const pad = 2600; // 2.6 km padding around bounding box for steep hill / trailhead detours
     const tx0 = Math.floor((minE - pad - HK80_TILE_ORIGIN_E) / HK80_TILE_SIZE_M);
     const tx1 = Math.floor((maxE + pad - HK80_TILE_ORIGIN_E) / HK80_TILE_SIZE_M);
     const ty0 = Math.floor((minN - pad - HK80_TILE_ORIGIN_N) / HK80_TILE_SIZE_M);
@@ -139,6 +143,11 @@ class HksarSpatialEngine {
       }
     }
     await Promise.all(tasks);
+
+    if (this.loadedShards.size !== this.lastBridgedShardCount) {
+      this.bridgeCurbsideTrailheadGaps();
+      this.lastBridgedShardCount = this.loadedShards.size;
+    }
   }
 
   private async loadDtmTile(key: string): Promise<DecodedDtmTile | null> {
@@ -181,6 +190,31 @@ class HksarSpatialEngine {
     return p;
   }
 
+  private indexEdgeInSegGrid(edgeIdx: number, pts: [number, number][]): void {
+    const CELL = 50;
+    for (let si = 0; si < pts.length - 1; si++) {
+      const ax = pts[si][0];
+      const ay = pts[si][1];
+      const bx = pts[si + 1][0];
+      const by = pts[si + 1][1];
+      const gx0 = Math.floor(Math.min(ax, bx) / CELL);
+      const gx1 = Math.floor(Math.max(ax, bx) / CELL);
+      const gy0 = Math.floor(Math.min(ay, by) / CELL);
+      const gy1 = Math.floor(Math.max(ay, by) / CELL);
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gy = gy0; gy <= gy1; gy++) {
+          const k = `${gx}_${gy}`;
+          let bucket = this.segGrid.get(k);
+          if (!bucket) {
+            bucket = [];
+            this.segGrid.set(k, bucket);
+          }
+          bucket.push({ edgeIdx, segIdx: si });
+        }
+      }
+    }
+  }
+
   private async loadVectorShard(key: string): Promise<void> {
     if (this.loadedShards.has(key)) return;
     const inflight = this.shardInflight.get(key);
@@ -199,13 +233,7 @@ class HksarSpatialEngine {
           }
         }
 
-        const kindWeight: Record<RawShardEdge['kind'], number> = {
-          trail: 1.0,
-          ped: 1.05,
-          osm: 1.14,
-          road: 1.32,
-        };
-
+        // Equal weight (1.0) across all walkable roads and mountain trails so true shortest distance wins
         for (const edge of data.edges || []) {
           const sig =
             edge.u < edge.v
@@ -216,7 +244,10 @@ class HksarSpatialEngine {
 
           const edgeIdx = this.edges.length;
           this.edges.push(edge);
-          const cost = Math.max(0.5, edge.len) * (kindWeight[edge.kind] ?? 1.1);
+          this.virtualEdgeFlags.push(false);
+          this.indexEdgeInSegGrid(edgeIdx, edge.pts);
+
+          const cost = Math.max(0.5, edge.len);
 
           let listU = this.adj.get(edge.u);
           if (!listU) {
@@ -251,6 +282,125 @@ class HksarSpatialEngine {
 
     this.shardInflight.set(key, p);
     return p;
+  }
+
+  /**
+   * Bridges curbside micro-gaps (<= 32m for trailheads meeting road centerlines, <= 14m for road micro-gaps)
+   * by inserting exact-geometry virtual T-junction connector edges to both endpoints of the target edge.
+   */
+  private bridgeCurbsideTrailheadGaps(): void {
+    const CELL = 50;
+    const polyLen = (pts: [number, number][]) => {
+      let d = 0;
+      for (let i = 1; i < pts.length; i++) {
+        d += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      }
+      return d;
+    };
+
+    const candidateDeadEnds: Array<{ nid: string; incidentKind: RawShardEdge['kind'] }> = [];
+    for (const [nid, nbs] of this.adj.entries()) {
+      if (this.bridgedDeadEnds.has(nid)) continue;
+      if (nbs.length === 1) {
+        const incEdge = this.edges[nbs[0].edgeIdx];
+        if (incEdge) {
+          candidateDeadEnds.push({ nid, incidentKind: incEdge.kind });
+        }
+      }
+    }
+
+    for (const { nid, incidentKind } of candidateDeadEnds) {
+      const pt = this.nodes.get(nid);
+      if (!pt) continue;
+      this.bridgedDeadEnds.add(nid);
+
+      const [ex, ey] = pt;
+      const gx0 = Math.floor(ex / CELL);
+      const gy0 = Math.floor(ey / CELL);
+
+      let best: {
+        edgeIdx: number;
+        segIdx: number;
+        t: number;
+        distM: number;
+      } | null = null;
+      let bestDistSq = 32 * 32;
+
+      for (let gx = gx0 - 1; gx <= gx0 + 1; gx++) {
+        for (let gy = gy0 - 1; gy <= gy0 + 1; gy++) {
+          const bucket = this.segGrid.get(`${gx}_${gy}`);
+          if (!bucket) continue;
+          for (const { edgeIdx, segIdx } of bucket) {
+            if (this.virtualEdgeFlags[edgeIdx]) continue;
+            const ed = this.edges[edgeIdx];
+            if (ed.u === nid || ed.v === nid) continue;
+            const maxGap = incidentKind !== 'road' || ed.kind !== 'road' ? 32 : 14;
+            const limitSq = Math.min(bestDistSq, maxGap * maxGap);
+
+            const ax = ed.pts[segIdx][0];
+            const ay = ed.pts[segIdx][1];
+            const bx = ed.pts[segIdx + 1][0];
+            const by = ed.pts[segIdx + 1][1];
+            const vx = bx - ax;
+            const vy = by - ay;
+            const lenSq = vx * vx + vy * vy;
+            const t =
+              lenSq > 1e-6
+                ? Math.max(0, Math.min(1, ((ex - ax) * vx + (ey - ay) * vy) / lenSq))
+                : 0;
+            const px = ax + t * vx;
+            const py = ay + t * vy;
+            const dSq = (ex - px) * (ex - px) + (ey - py) * (ey - py);
+            if (dSq < limitSq) {
+              bestDistSq = dSq;
+              best = { edgeIdx, segIdx, t, distM: Math.sqrt(dSq) };
+            }
+          }
+        }
+      }
+
+      if (!best) continue;
+      const targetEdge = this.edges[best.edgeIdx];
+      const sliceToU = this.sliceEdgePolyline(targetEdge.pts, best.segIdx, best.t, 0, 0);
+      const sliceToV = this.sliceEdgePolyline(
+        targetEdge.pts,
+        best.segIdx,
+        best.t,
+        targetEdge.pts.length - 2,
+        1
+      );
+
+      const addVirtualConnector = (goalNode: string, tailPts: [number, number][]) => {
+        const pts: [number, number][] = [[ex, ey], ...tailPts];
+        const len = Math.max(0.5, polyLen(pts));
+        const vEdgeIdx = this.edges.length;
+        this.edges.push({
+          u: nid,
+          v: goalNode,
+          len,
+          kind: 'trail',
+          pts,
+        });
+        this.virtualEdgeFlags.push(true);
+
+        let listA = this.adj.get(nid);
+        if (!listA) {
+          listA = [];
+          this.adj.set(nid, listA);
+        }
+        listA.push({ to: goalNode, edgeIdx: vEdgeIdx, forward: true, cost: len, len });
+
+        let listB = this.adj.get(goalNode);
+        if (!listB) {
+          listB = [];
+          this.adj.set(goalNode, listB);
+        }
+        listB.push({ to: nid, edgeIdx: vEdgeIdx, forward: false, cost: len, len });
+      };
+
+      addVirtualConnector(targetEdge.u, sliceToU);
+      addVirtualConnector(targetEdge.v, sliceToV);
+    }
   }
 
   /**
@@ -306,7 +456,7 @@ class HksarSpatialEngine {
   private findNearestEdgeProjection(
     e: number,
     n: number,
-    maxSnapDistM = 220
+    maxSnapDistM = 300
   ): {
     edgeIdx: number;
     segIdx: number;
@@ -326,9 +476,9 @@ class HksarSpatialEngine {
     let bestDistSq = maxSnapDistM * maxSnapDistM;
 
     for (let ei = 0; ei < this.edges.length; ei++) {
+      if (this.virtualEdgeFlags[ei]) continue;
       const pts = this.edges[ei].pts;
       if (pts.length < 2) continue;
-      // Quick bbox check on first/last point
       const pFirst = pts[0];
       if (Math.abs(pFirst[0] - e) > 4500 || Math.abs(pFirst[1] - n) > 4500) continue;
 
@@ -402,16 +552,16 @@ class HksarSpatialEngine {
   }
 
   /**
-   * Routes a single sub-segment from [lng1, lat1] to [lng2, lat2] using A* Snap-to-Trail
-   * (falling back smoothly to direct line if off-trail or disconnected).
+   * Routes a single sub-segment from [lng1, lat1] to [lng2, lat2] using equal-weight A* Snap-to-Trail/Road,
+   * returning both the geometry and whether auto-snap had to fall back to a straight line.
    */
-  public async routeSegment(
+  public async routeSegmentWithStatus(
     from: [number, number],
     to: [number, number],
     snapToTrail: boolean
-  ): Promise<[number, number][]> {
+  ): Promise<{ path: [number, number][]; snapFallback: boolean }> {
     if (!snapToTrail) {
-      return [from, to];
+      return { path: [from, to], snapFallback: false };
     }
 
     const [e1, n1] = lngLatToHk80(from[0], from[1]);
@@ -423,10 +573,10 @@ class HksarSpatialEngine {
       Math.max(n1, n2)
     );
 
-    const snapStart = this.findNearestEdgeProjection(e1, n1, 240);
-    const snapEnd = this.findNearestEdgeProjection(e2, n2, 240);
+    const snapStart = this.findNearestEdgeProjection(e1, n1, 300);
+    const snapEnd = this.findNearestEdgeProjection(e2, n2, 300);
     if (!snapStart || !snapEnd) {
-      return [from, to];
+      return { path: [from, to], snapFallback: true };
     }
 
     // Same edge shortcut!
@@ -439,7 +589,10 @@ class HksarSpatialEngine {
         snapEnd.segIdx,
         snapEnd.t
       );
-      return [from, ...sub.map((p) => hk80ToLngLat(p[0], p[1])), to];
+      return {
+        path: [from, ...sub.map((p) => hk80ToLngLat(p[0], p[1])), to],
+        snapFallback: false,
+      };
     }
 
     // Run A* from both endpoints of snapStart.edge to both endpoints of snapEnd.edge
@@ -486,7 +639,6 @@ class HksarSpatialEngine {
     const gScore = new Map<string, number>();
     const prev = new Map<string, { parent: string; edgeIdx: number; forward: boolean }>();
 
-    // Binary min-heap priority queue
     const heap: Array<{ node: string; f: number }> = [];
     const pushHeap = (item: { node: string; f: number }) => {
       heap.push(item);
@@ -543,10 +695,10 @@ class HksarSpatialEngine {
     const reachedGoals = new Set<string>();
 
     const directDist = Math.hypot(e2 - e1, n2 - n1);
-    const maxSearchCost = Math.max(3500, directDist * 4.5);
+    const maxSearchCost = Math.max(16000, directDist * 14);
     let expansions = 0;
 
-    while (heap.length > 0 && expansions < 45000) {
+    while (heap.length > 0 && expansions < 90000) {
       const cur = popHeap();
       expansions++;
       const curG = gScore.get(cur.node) ?? Infinity;
@@ -573,13 +725,12 @@ class HksarSpatialEngine {
     const totalU = (gScore.get(endEdge.u) ?? Infinity) + lenEndU;
     const totalV = (gScore.get(endEdge.v) ?? Infinity) + lenEndV;
     if (!Number.isFinite(totalU) && !Number.isFinite(totalV)) {
-      return [from, to];
+      return { path: [from, to], snapFallback: true };
     }
 
     const bestGoal = totalU <= totalV ? endEdge.u : endEdge.v;
     const endTail = bestGoal === endEdge.u ? endPtsFromU : endPtsFromV;
 
-    // Reconstruct graph chain back to startEdge.u or startEdge.v
     const chainEdges: Array<{ edgeIdx: number; forward: boolean }> = [];
     let cursor = bestGoal;
     let safety = 0;
@@ -610,7 +761,16 @@ class HksarSpatialEngine {
       wgsPath.push(hk80ToLngLat(pt[0], pt[1]));
     }
     wgsPath.push(to);
-    return wgsPath;
+    return { path: wgsPath, snapFallback: false };
+  }
+
+  public async routeSegment(
+    from: [number, number],
+    to: [number, number],
+    snapToTrail: boolean
+  ): Promise<[number, number][]> {
+    const res = await this.routeSegmentWithStatus(from, to, snapToTrail);
+    return res.path;
   }
 
   /**

@@ -39,6 +39,7 @@ export interface ComputedLeg {
   fromCpId: string;
   toCpId: string;
   mode: LegMode;
+  snapFallback?: boolean; // true when mode === 'snap' could not find a connected trail/road path
   geometry: [number, number][]; // [lng, lat][]
   forwardBearingDeg: number; // 0..360 direct CP-to-CP MGRS Grid Bearing
   contoursUp: number;

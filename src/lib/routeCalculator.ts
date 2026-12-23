@@ -112,8 +112,16 @@ export async function computeDayRoute(
     ];
 
     const stitched: [number, number][] = [];
+    let legSnapFallback = false;
     for (let s = 0; s < controlPts.length - 1; s++) {
-      const subPath = await spatialEngine.routeSegment(controlPts[s], controlPts[s + 1], snap);
+      const { path: subPath, snapFallback } = await spatialEngine.routeSegmentWithStatus(
+        controlPts[s],
+        controlPts[s + 1],
+        snap
+      );
+      if (snapFallback) {
+        legSnapFallback = true;
+      }
       if (s === 0) {
         stitched.push(...subPath);
       } else {
@@ -155,7 +163,10 @@ export async function computeDayRoute(
     const arrivalTime = formatMinsToHhMm(arrivalMins);
 
     // Rest on row i corresponds to rest taken after arriving at CP (i+1), except final destination has 0 rest
-    const restAfterLeg = i < cps.length - 2 ? Math.max(0, Math.round(fromCp.restMins || 0)) : Math.max(0, Math.round(fromCp.restMins || 0));
+    const restAfterLeg =
+      i < cps.length - 2
+        ? Math.max(0, Math.round(fromCp.restMins || 0))
+        : Math.max(0, Math.round(fromCp.restMins || 0));
     clockMins = arrivalMins + restAfterLeg;
 
     totalAscentM += ascentM;
@@ -171,6 +182,7 @@ export async function computeDayRoute(
       fromCpId: fromCp.id,
       toCpId: toCp.id,
       mode: custom.mode,
+      snapFallback: legSnapFallback,
       geometry: stitched,
       forwardBearingDeg,
       contoursUp,
