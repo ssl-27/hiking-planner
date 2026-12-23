@@ -3,11 +3,13 @@ import * as maplibregl from 'maplibre-gl';
 import { Protocol } from 'pmtiles';
 import {
   AlertTriangle,
+  Check,
   Crosshair,
   GitBranch,
   Grid,
   Hand,
   MapPin,
+  Move,
   Navigation,
   Search,
   Trash2,
@@ -24,13 +26,12 @@ import {
   mgrsToLngLat,
 } from '../lib/mgrs';
 import { getCpLabel, getLegKey } from '../lib/routeCalculator';
-import { spatialEngine } from '../lib/spatialData';
+import { spatialEngine, type AlternativeRouteCandidate } from '../lib/spatialData';
 import type { Checkpoint, ComputedLeg, DayPlan, MgrsZoneSquare } from '../types/planner';
 
 let maplibreConfigured = false;
 function ensureMaplibreConfigured() {
   if (!maplibreConfigured) {
-    // Explicitly point MapLibre v6 to the static worker asset so Vite dev & GitHub Pages never fail to spawn GeoJSON workers
     const workerUrl = new URL('./maplibre-gl-worker.mjs', window.location.href).toString();
     maplibregl.setWorkerUrl(workerUrl);
 
@@ -40,7 +41,7 @@ function ensureMaplibreConfigured() {
   }
 }
 
-export type MapClickTool = 'add-cp' | 'add-wp' | 'pan';
+export type MapClickTool = 'add-cp' | 'pan';
 
 type MapSelection =
   | { kind: 'leg'; legKey: string; fromIdx: number; toIdx: number }
@@ -56,11 +57,41 @@ interface ProjectedLegPath {
   mode: 'snap' | 'direct';
   snapFallback: boolean;
   isPreview: boolean;
+  screenPts: Array<{ x: number; y: number }>;
   d: string;
   arrowTransforms: string[];
   midScreenPt: { x: number; y: number } | null;
   distanceKm: number;
 }
+
+interface ProjectedAltRoute {
+  candidate: AlternativeRouteCandidate;
+  d: string;
+  labelPt: { x: number; y: number } | null;
+}
+
+interface SelectedLegHandle {
+  key: string;
+  legKey: string;
+  insertIndex: number;
+  x: number;
+  y: number;
+  fromLngLat: [number, number];
+  toLngLat: [number, number];
+}
+
+interface ActiveRerouteDrag {
+  legKey: string;
+  insertIndex: number;
+  fromLngLat: [number, number];
+  toLngLat: [number, number];
+  pointerType: string;
+  fingerPt: { x: number; y: number };
+  targetPt: { x: number; y: number };
+  targetLngLat: [number, number];
+}
+
+const TOUCH_LIFT_OFFSET_PX = 44;
 
 function pointToPolylineDistMetersHk80(
   pe: number,
@@ -88,6 +119,63 @@ function pointToPolylineDistMetersHk80(
   return best;
 }
 
+function nearestPointOnScreenPolyline(
+  px: number,
+  py: number,
+  pts: Array<{ x: number; y: number }>
+): { x: number; y: number } | null {
+  if (pts.length === 0) return null;
+  if (pts.length === 1) return pts[0];
+  let bestX = pts[0].x;
+  let bestY = pts[0].y;
+  let bestD2 = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const ax = pts[i].x;
+    const ay = pts[i].y;
+    const bx = pts[i + 1].x;
+    const by = pts[i + 1].y;
+    const vx = bx - ax;
+    const vy = by - ay;
+    const l2 = vx * vx + vy * vy;
+    const t = l2 > 1e-4 ? Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / l2)) : 0;
+    const qx = ax + t * vx;
+    const qy = ay + t * vy;
+    const d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      bestX = qx;
+      bestY = qy;
+    }
+  }
+  return { x: bestX, y: bestY };
+}
+
+function midpointOfScreenSlice(pts: Array<{ x: number; y: number }>): { x: number; y: number } | null {
+  if (pts.length === 0) return null;
+  if (pts.length === 1) return pts[0];
+  let total = 0;
+  const segs: number[] = [];
+  for (let i = 1; i < pts.length; i++) {
+    const l = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    segs.push(l);
+    total += l;
+  }
+  if (total < 1) return pts[Math.floor(pts.length / 2)];
+  const half = total * 0.5;
+  let acc = 0;
+  for (let i = 0; i < segs.length; i++) {
+    if (acc + segs[i] >= half && segs[i] > 0.1) {
+      const t = (half - acc) / segs[i];
+      return {
+        x: pts[i].x + t * (pts[i + 1].x - pts[i].x),
+        y: pts[i].y + t * (pts[i + 1].y - pts[i].y),
+      };
+    }
+    acc += segs[i];
+  }
+  return pts[pts.length - 1];
+}
+
 interface MapCanvasProps {
   day: DayPlan;
   computedLegs: ComputedLeg[];
@@ -103,8 +191,8 @@ interface MapCanvasProps {
   onInsertCheckpointAfter: (afterCpId: string, lng: number, lat: number) => void;
   onMoveCheckpoint: (cpId: string, lng: number, lat: number) => void;
   onDeleteCheckpoint: (cpId: string) => void;
-  onInsertWaypointOnNearestLeg: (lng: number, lat: number) => void;
   onInsertWaypointAt: (legKey: string, insertIndex: number, lng: number, lat: number) => void;
+  onSetLegWaypoints: (legKey: string, coords: [number, number][]) => void;
   onMoveWaypoint: (legKey: string, wpId: string, lng: number, lat: number) => void;
   onDeleteWaypoint: (legKey: string, wpId: string) => void;
   onPromoteWaypointToCheckpoint: (legKey: string, wpId: string) => void;
@@ -130,6 +218,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   onMoveCheckpoint,
   onDeleteCheckpoint,
   onInsertWaypointAt,
+  onSetLegWaypoints,
   onMoveWaypoint,
   onDeleteWaypoint,
   onPromoteWaypointToCheckpoint,
@@ -149,76 +238,59 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   toolRef.current = tool;
 
   const [selection, setSelection] = useState<MapSelection>(null);
+  const selectionRef = useRef<MapSelection>(null);
+  selectionRef.current = selection;
+
   const [hoveredLeg, setHoveredLeg] = useState<{
     legKey: string;
     fromIdx: number;
     toIdx: number;
+    ghostX: number;
+    ghostY: number;
   } | null>(null);
+
+  const [activeDrag, setActiveDrag] = useState<ActiveRerouteDrag | null>(null);
+  const [altCandidates, setAltCandidates] = useState<AlternativeRouteCandidate[]>([]);
+  const [loadingAlts, setLoadingAlts] = useState<boolean>(false);
+
   const [showJumpSearch, setShowJumpSearch] = useState<boolean>(false);
   const [viewTick, setViewTick] = useState<number>(0);
 
   const suppressNextMapClickRef = useRef<boolean>(false);
 
-  // Smart waypoint attachment for "+ 繞道點" tool:
-  // 1) If a route leg is currently selected/highlighted, attach to that selected leg;
-  // 2) Otherwise attach to whichever rendered route leg polyline is closest to the click;
-  // 3) Insert in travel sequence along the leg if multiple waypoints exist on that leg.
-  const handleSmartInsertWaypoint = useCallback(
-    (lng: number, lat: number) => {
+  // Given a legKey and a target (lng, lat), find the sequential sub-span [0 .. wps.length]
+  // along that leg's rendered polyline so multiple waypoints always stay ordered.
+  const resolveSpanForLeg = useCallback(
+    (
+      legKey: string,
+      lng: number,
+      lat: number
+    ): {
+      insertIndex: number;
+      fromLngLat: [number, number];
+      toLngLat: [number, number];
+    } | null => {
       const cps = day.checkpoints;
-      if (cps.length < 2) return;
+      const legIdx = cps.findIndex(
+        (c, i) => i < cps.length - 1 && getLegKey(c.id, cps[i + 1].id) === legKey
+      );
+      if (legIdx < 0) return null;
 
-      const [pe, pn] = lngLatToHk80(lng, lat);
-      const computedMap = new Map<string, ComputedLeg>();
-      for (const cl of computedLegs) {
-        computedMap.set(getLegKey(cl.fromCpId, cl.toCpId), cl);
-      }
-
-      let targetLegIdx = -1;
-      if (selection?.kind === 'leg') {
-        const idx = cps.findIndex(
-          (c, i) =>
-            i < cps.length - 1 && getLegKey(c.id, cps[i + 1].id) === selection.legKey
-        );
-        if (idx >= 0) targetLegIdx = idx;
-      }
-
-      if (targetLegIdx < 0) {
-        let bestDist = Infinity;
-        targetLegIdx = cps.length - 2;
-        for (let i = 0; i < cps.length - 1; i++) {
-          const key = getLegKey(cps[i].id, cps[i + 1].id);
-          const custom = day.legs[key] || { mode: 'snap', waypoints: [] };
-          const comp = computedMap.get(key);
-          const poly: [number, number][] =
-            comp && comp.geometry.length >= 2
-              ? comp.geometry
-              : [
-                  [cps[i].lng, cps[i].lat],
-                  ...custom.waypoints.map((w): [number, number] => [w.lng, w.lat]),
-                  [cps[i + 1].lng, cps[i + 1].lat],
-                ];
-          const d = pointToPolylineDistMetersHk80(pe, pn, poly);
-          if (d < bestDist) {
-            bestDist = d;
-            targetLegIdx = i;
-          }
-        }
-      }
-
-      const fromCp = cps[targetLegIdx];
-      const toCp = cps[targetLegIdx + 1];
-      const legKey = getLegKey(fromCp.id, toCp.id);
+      const fromCp = cps[legIdx];
+      const toCp = cps[legIdx + 1];
       const custom = day.legs[legKey] || { mode: 'snap', waypoints: [] };
       const wps = custom.waypoints;
 
       if (wps.length === 0) {
-        onInsertWaypointAt(legKey, 0, lng, lat);
-        return;
+        return {
+          insertIndex: 0,
+          fromLngLat: [fromCp.lng, fromCp.lat],
+          toLngLat: [toCp.lng, toCp.lat],
+        };
       }
 
-      // Split the rendered leg geometry monotonically at existing waypoints so the new waypoint inserts in travel order
-      const comp = computedMap.get(legKey);
+      const [pe, pn] = lngLatToHk80(lng, lat);
+      const comp = computedLegs.find((l) => getLegKey(l.fromCpId, l.toCpId) === legKey);
       const fullGeom: [number, number][] =
         comp && comp.geometry.length >= 2
           ? comp.geometry
@@ -260,18 +332,37 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         }
       }
 
-      onInsertWaypointAt(legKey, bestSpan, lng, lat);
+      const ctrlPts: [number, number][] = [
+        [fromCp.lng, fromCp.lat],
+        ...wps.map((w): [number, number] => [w.lng, w.lat]),
+        [toCp.lng, toCp.lat],
+      ];
+
+      return {
+        insertIndex: bestSpan,
+        fromLngLat: ctrlPts[bestSpan],
+        toLngLat: ctrlPts[bestSpan + 1],
+      };
     },
-    [day.checkpoints, day.legs, computedLegs, selection, onInsertWaypointAt]
+    [day.checkpoints, day.legs, computedLegs]
+  );
+
+  const insertWaypointOnLeg = useCallback(
+    (legKey: string, lng: number, lat: number) => {
+      const span = resolveSpanForLeg(legKey, lng, lat);
+      if (!span) return;
+      onInsertWaypointAt(legKey, span.insertIndex, lng, lat);
+    },
+    [resolveSpanForLeg, onInsertWaypointAt]
   );
 
   const callbacksRef = useRef({
     onAddCheckpoint,
-    handleSmartInsertWaypoint,
+    insertWaypointOnLeg,
   });
   callbacksRef.current = {
     onAddCheckpoint,
-    handleSmartInsertWaypoint,
+    insertWaypointOnLeg,
   };
 
   const [cursorHud, setCursorHud] = useState<{
@@ -467,14 +558,20 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       }
 
       const { lng, lat } = ev.lngLat;
+
+      // Mobile & Desktop: when a route leg is actively highlighted/selected, tapping any trail on the map
+      // directly reroutes that highlighted leg through the tapped point (no toolbar mode switch required!)
+      if (selectionRef.current?.kind === 'leg') {
+        callbacksRef.current.insertWaypointOnLeg(selectionRef.current.legKey, lng, lat);
+        return;
+      }
+
       if (toolRef.current === 'pan') {
         setSelection(null);
         return;
       }
       if (toolRef.current === 'add-cp') {
         callbacksRef.current.onAddCheckpoint(lng, lat);
-      } else if (toolRef.current === 'add-wp') {
-        callbacksRef.current.handleSmartInsertWaypoint(lng, lat);
       }
     });
 
@@ -494,7 +591,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     };
   }, [bumpRender, updateGridOverlay]);
 
-  // Keep MGRS grid updated on pan/zoom and toggle
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -524,7 +620,53 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     }
   }, [day.id, day.checkpoints, selection]);
 
-  // Project every route leg into crisp main-thread SVG coordinates with directional arrows & midpoint
+  // Compute 2-3 grey alternative candidate routes automatically whenever a snapped leg is selected!
+  useEffect(() => {
+    let cancelled = false;
+    if (selection?.kind !== 'leg') {
+      setAltCandidates([]);
+      setLoadingAlts(false);
+      return;
+    }
+
+    const fromCp = day.checkpoints[selection.fromIdx];
+    const toCp = day.checkpoints[selection.toIdx];
+    const custom = day.legs[selection.legKey] || { mode: 'snap', waypoints: [] };
+    if (!fromCp || !toCp || custom.mode !== 'snap') {
+      setAltCandidates([]);
+      setLoadingAlts(false);
+      return;
+    }
+
+    const comp = computedLegs.find((l) => getLegKey(l.fromCpId, l.toCpId) === selection.legKey);
+    setLoadingAlts(true);
+
+    spatialEngine
+      .findAlternativeRoutes(
+        [fromCp.lng, fromCp.lat],
+        [toCp.lng, toCp.lat],
+        comp?.geometry || [],
+        custom.waypoints.length > 0
+      )
+      .then((cands) => {
+        if (!cancelled) {
+          setAltCandidates(cands);
+          setLoadingAlts(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAltCandidates([]);
+          setLoadingAlts(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selection, day.checkpoints, day.legs, computedLegs]);
+
+  // Project every route leg into crisp main-thread SVG coordinates
   const projectedLegs = useMemo<ProjectedLegPath[]>(() => {
     void viewTick;
     const map = mapRef.current;
@@ -554,7 +696,10 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
               [toCp.lng, toCp.lat],
             ];
 
-      const screenPts = coords.map(([lng, lat]) => map.project([lng, lat]));
+      const screenPts = coords.map(([lng, lat]) => {
+        const p = map.project([lng, lat]);
+        return { x: p.x, y: p.y };
+      });
       if (screenPts.length < 2) continue;
 
       const d = screenPts
@@ -619,6 +764,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         mode: custom.mode,
         snapFallback: Boolean(computed?.snapFallback && custom.mode === 'snap'),
         isPreview: !computed,
+        screenPts,
         d,
         arrowTransforms,
         midScreenPt: midSample ? { x: midSample.x, y: midSample.y } : null,
@@ -629,7 +775,242 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     return results;
   }, [day.checkpoints, day.legs, computedLegs, viewTick]);
 
-  // Render draggable Checkpoint pins & user-added Detour Waypoint dots (clean map: NO "+" mid-leg clutter!)
+  // Project 2-3 grey alternative candidate routes onto the SVG overlay when a leg is selected
+  const projectedAltRoutes = useMemo<ProjectedAltRoute[]>(() => {
+    void viewTick;
+    const map = mapRef.current;
+    if (!map || selection?.kind !== 'leg' || altCandidates.length === 0) return [];
+
+    const activeLeg = projectedLegs.find((l) => l.legKey === selection.legKey);
+    const activePts = activeLeg?.screenPts || [];
+    const placedPills: Array<{ x: number; y: number }> = [];
+
+    return altCandidates.map((cand) => {
+      const pts = cand.geometry.map(([lng, lat]) => {
+        const p = map.project([lng, lat]);
+        return { x: p.x, y: p.y };
+      });
+      const d = pts
+        .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+        .join(' ');
+
+      let labelPt: { x: number; y: number } | null = null;
+      if (pts.length >= 3) {
+        let bestScore = -Infinity;
+        const iStart = Math.max(1, Math.floor(pts.length * 0.15));
+        const iEnd = Math.min(pts.length - 2, Math.ceil(pts.length * 0.85));
+        for (let k = iStart; k <= iEnd; k++) {
+          const p = pts[k];
+          const nearActive = nearestPointOnScreenPolyline(p.x, p.y, activePts);
+          const distActive = nearActive
+            ? Math.hypot(p.x - nearActive.x, p.y - nearActive.y)
+            : 120;
+          let minPillDist = 200;
+          for (const prev of placedPills) {
+            minPillDist = Math.min(minPillDist, Math.hypot(p.x - prev.x, p.y - prev.y));
+          }
+          const score = Math.min(distActive, 160) + Math.min(minPillDist, 110) * 0.8;
+          if (score > bestScore) {
+            bestScore = score;
+            labelPt = p;
+          }
+        }
+      }
+      if (labelPt) {
+        placedPills.push(labelPt);
+      }
+
+      return { candidate: cand, d, labelPt };
+    });
+  }, [altCandidates, selection, projectedLegs, viewTick]);
+
+  // Compute thumb-friendly drag handle(s) ONLY for the currently selected leg!
+  const selectedLegHandles = useMemo<SelectedLegHandle[]>(() => {
+    void viewTick;
+    const map = mapRef.current;
+    if (!map || selection?.kind !== 'leg' || activeDrag) return [];
+
+    const fromCp = day.checkpoints[selection.fromIdx];
+    const toCp = day.checkpoints[selection.toIdx];
+    if (!fromCp || !toCp) return [];
+
+    const legKey = selection.legKey;
+    const custom = day.legs[legKey] || { mode: 'snap', waypoints: [] };
+    const wps = custom.waypoints;
+    const comp = computedLegs.find((l) => getLegKey(l.fromCpId, l.toCpId) === legKey);
+
+    const fullGeom: [number, number][] =
+      comp && comp.geometry.length >= 2
+        ? comp.geometry
+        : [
+            [fromCp.lng, fromCp.lat],
+            ...wps.map((w): [number, number] => [w.lng, w.lat]),
+            [toCp.lng, toCp.lat],
+          ];
+
+    const ctrlPts: [number, number][] = [
+      [fromCp.lng, fromCp.lat],
+      ...wps.map((w): [number, number] => [w.lng, w.lat]),
+      [toCp.lng, toCp.lat],
+    ];
+
+    const splitIndices: number[] = [0];
+    let searchStart = 0;
+    for (const wp of wps) {
+      const [we, wn] = lngLatToHk80(wp.lng, wp.lat);
+      let bestV = searchStart;
+      let bestD = Infinity;
+      for (let v = searchStart; v < fullGeom.length; v++) {
+        const [ve, vn] = lngLatToHk80(fullGeom[v][0], fullGeom[v][1]);
+        const d = Math.hypot(ve - we, vn - wn);
+        if (d < bestD) {
+          bestD = d;
+          bestV = v;
+        }
+      }
+      splitIndices.push(bestV);
+      searchStart = bestV;
+    }
+    splitIndices.push(fullGeom.length - 1);
+
+    const handles: SelectedLegHandle[] = [];
+    for (let s = 0; s < splitIndices.length - 1; s++) {
+      const i0 = splitIndices[s];
+      const i1 = Math.max(i0 + 1, Math.min(fullGeom.length - 1, splitIndices[s + 1]));
+      const sliceScreen = fullGeom.slice(i0, i1 + 1).map(([lng, lat]) => {
+        const p = map.project([lng, lat]);
+        return { x: p.x, y: p.y };
+      });
+      const mid = midpointOfScreenSlice(sliceScreen);
+      if (mid) {
+        handles.push({
+          key: `${legKey}-span-${s}`,
+          legKey,
+          insertIndex: s,
+          x: mid.x,
+          y: mid.y,
+          fromLngLat: ctrlPts[s],
+          toLngLat: ctrlPts[s + 1],
+        });
+      }
+    }
+    return handles;
+  }, [selection, day.checkpoints, day.legs, computedLegs, viewTick, activeDrag]);
+
+  // Unified pointer-drag session starter for:
+  // 1) Desktop mouse drag directly anywhere on the purple route line
+  // 2) Mobile touch (with lifted 44px crosshair above thumb!) or desktop drag on the selected leg's handle
+  const beginReroutePointerDrag = useCallback(
+    (params: {
+      clientX: number;
+      clientY: number;
+      pointerType: string;
+      legKey: string;
+      fromIdx: number;
+      toIdx: number;
+      insertIndex: number;
+      fromLngLat: [number, number];
+      toLngLat: [number, number];
+      selectLegIfTap: boolean;
+    }) => {
+      const map = mapRef.current;
+      const container = containerRef.current;
+      if (!map || !container) return;
+
+      const startX = params.clientX;
+      const startY = params.clientY;
+      const liftY = params.pointerType === 'touch' ? TOUCH_LIFT_OFFSET_PX : 0;
+
+      const computePoints = (cx: number, cy: number) => {
+        const rect = container.getBoundingClientRect();
+        const fx = Math.max(0, Math.min(rect.width, cx - rect.left));
+        const fy = Math.max(0, Math.min(rect.height, cy - rect.top));
+        const tx = fx;
+        const ty = Math.max(14, fy - liftY);
+        const ll = map.unproject([tx, ty]);
+        return {
+          fingerPt: { x: fx, y: fy },
+          targetPt: { x: tx, y: ty },
+          targetLngLat: [ll.lng, ll.lat] as [number, number],
+        };
+      };
+
+      map.dragPan.disable();
+      let moved = false;
+      let latest = computePoints(startX, startY);
+
+      // If starting from the dedicated touch drag handle on mobile, show the lifted crosshair immediately!
+      if (!params.selectLegIfTap) {
+        setActiveDrag({
+          legKey: params.legKey,
+          insertIndex: params.insertIndex,
+          fromLngLat: params.fromLngLat,
+          toLngLat: params.toLngLat,
+          pointerType: params.pointerType,
+          ...latest,
+        });
+      }
+
+      const onMove = (ev: PointerEvent) => {
+        const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+        if (!moved && dist >= 5) {
+          moved = true;
+          setHoveredLeg(null);
+        }
+        if (moved || !params.selectLegIfTap) {
+          latest = computePoints(ev.clientX, ev.clientY);
+          setActiveDrag({
+            legKey: params.legKey,
+            insertIndex: params.insertIndex,
+            fromLngLat: params.fromLngLat,
+            toLngLat: params.toLngLat,
+            pointerType: params.pointerType,
+            ...latest,
+          });
+        }
+      };
+
+      const finish = (commit: boolean) => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        map.dragPan.enable();
+        setActiveDrag(null);
+        suppressNextMapClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextMapClickRef.current = false;
+        }, 120);
+
+        if (!commit) return;
+
+        if (moved) {
+          onInsertWaypointAt(
+            params.legKey,
+            params.insertIndex,
+            latest.targetLngLat[0],
+            latest.targetLngLat[1]
+          );
+        } else if (params.selectLegIfTap) {
+          setSelection({
+            kind: 'leg',
+            legKey: params.legKey,
+            fromIdx: params.fromIdx,
+            toIdx: params.toIdx,
+          });
+        }
+      };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+
+      window.addEventListener('pointermove', onMove, { passive: true });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+    },
+    [onInsertWaypointAt]
+  );
+
+  // Render draggable Checkpoint pins & user-added Detour Waypoint dots
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -639,7 +1020,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     wpMarkersRef.current.forEach((m) => m.remove());
     wpMarkersRef.current = [];
 
-    // 1. Checkpoints (SP, 1, 2...)
     day.checkpoints.forEach((cp: Checkpoint, idx: number) => {
       const label = getCpLabel(idx);
       const isSelected =
@@ -674,7 +1054,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       cpMarkersRef.current.push(marker);
     });
 
-    // 2. User-placed Detour Waypoint dots (added via top toolbar "+ 繞道點")
     for (let i = 0; i < day.checkpoints.length - 1; i++) {
       const fromCp = day.checkpoints[i];
       const toCp = day.checkpoints[i + 1];
@@ -804,8 +1183,8 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   );
 
   const hoveredLegDetail = useMemo(
-    () => (!selection && hoveredLeg ? buildLegDetail(hoveredLeg) : null),
-    [selection, hoveredLeg, buildLegDetail]
+    () => (!selection && !activeDrag && hoveredLeg ? buildLegDetail(hoveredLeg) : null),
+    [selection, activeDrag, hoveredLeg, buildLegDetail]
   );
 
   const selectedCpDetail = useMemo(() => {
@@ -820,6 +1199,17 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     [projectedLegs]
   );
 
+  // Project rubber-band endpoints during active drag
+  const activeDragRubberBandD = useMemo<string | null>(() => {
+    void viewTick;
+    const map = mapRef.current;
+    if (!map || !activeDrag) return null;
+    const a = map.project(activeDrag.fromLngLat);
+    const c = map.project(activeDrag.toLngLat);
+    const b = activeDrag.targetPt;
+    return `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} L ${b.x.toFixed(1)} ${b.y.toFixed(1)} L ${c.x.toFixed(1)} ${c.y.toFixed(1)}`;
+  }, [activeDrag, viewTick]);
+
   return (
     <section className="map-pane" aria-label="1:20,000 iB20000 地形圖規劃區">
       <div className="map-floating-toolbar">
@@ -827,28 +1217,24 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
           <button
             id="tool-add-cp-btn"
             type="button"
-            className={`map-tool-btn ${tool === 'add-cp' ? 'active' : ''}`}
-            onClick={() => setTool('add-cp')}
+            className={`map-tool-btn ${tool === 'add-cp' && selection?.kind !== 'leg' ? 'active' : ''}`}
+            onClick={() => {
+              setTool('add-cp');
+              setSelection(null);
+            }}
             title="點擊地圖依序新增控制點 (SP, 1, 2...)"
           >
             <MapPin size={14} />
             <span>+ 控制點</span>
           </button>
           <button
-            id="tool-add-wp-btn"
-            type="button"
-            className={`map-tool-btn ${tool === 'add-wp' ? 'active' : ''}`}
-            onClick={() => setTool('add-wp')}
-            title="點擊地圖插入繞道途經點（自動吸附至最近或已選取路段，不新增行程表 CP）"
-          >
-            <GitBranch size={14} />
-            <span>+ 繞道點</span>
-          </button>
-          <button
             id="tool-pan-btn"
             type="button"
-            className={`map-tool-btn ${tool === 'pan' ? 'active' : ''}`}
-            onClick={() => setTool('pan')}
+            className={`map-tool-btn ${tool === 'pan' && selection?.kind !== 'leg' ? 'active' : ''}`}
+            onClick={() => {
+              setTool('pan');
+              setSelection(null);
+            }}
             title="平移地圖模式 (避免誤觸新增點位)"
           >
             <Hand size={14} />
@@ -902,11 +1288,9 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
           )}
         </div>
 
-        {tool === 'add-wp' && day.checkpoints.length >= 2 && (
+        {selection?.kind === 'leg' && selectedLegDetail && (
           <div className="wp-mode-hint-pill">
-            {selectedLegDetail
-              ? `點擊地圖即可為「${selectedLegDetail.label}」加入繞道點（可拖曳紫點微調）`
-              : '點擊地圖欲途經的山徑或街道，即自動為最近路段加入繞道點'}
+            改道「{selectedLegDetail.label}」：點選灰色替代路線、拖曳紫圓掣，或直接點擊欲途經山徑
           </div>
         )}
 
@@ -949,27 +1333,23 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         )}
       </div>
 
-      {/* Hover Preview Compact Leg Info Bar (clean by default, appears on hover when nothing is pinned) */}
+      {/* Hover Preview Compact Leg Info Bar (Desktop hover) */}
       {hoveredLegDetail && (
-        <div
-          className="map-selection-bar hover-preview"
-          role="status"
-          aria-live="polite"
-        >
+        <div className="map-selection-bar hover-preview" role="status" aria-live="polite">
           <div className="sel-title">
             <strong>路段 {hoveredLegDetail.label}</strong>
             <span>
               {hoveredLegDetail.distanceKm.toFixed(2)} km · +{hoveredLegDetail.ascentM}m / -
-              {hoveredLegDetail.descentM}m · {hoveredLegDetail.movingTimeMins} mins ·{' '}
-              {hoveredLegDetail.statusText}
+              {hoveredLegDetail.descentM}m · {hoveredLegDetail.movingTimeMins}m ·{' '}
+              {hoveredLegDetail.statusText}（直接拖曳紫線改道，或點擊查看替代路線）
             </span>
           </div>
         </div>
       )}
 
-      {/* Pinned Compact Leg Info & Edit Bar (when a route leg is tapped/clicked) */}
+      {/* Pinned Compact Leg Info, 1-Tap Grey Alternative Routes & Edit Bar */}
       {selectedLegDetail && (
-        <div className="map-selection-bar" role="region" aria-label="路段資訊與編輯工具">
+        <div className="map-selection-bar" role="region" aria-label="路段資訊與改道工具">
           <div className="sel-title">
             <strong>路段 {selectedLegDetail.label}</strong>
             <span>
@@ -978,10 +1358,31 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
               {selectedLegDetail.statusText}
             </span>
           </div>
+
+          {/* 1-Tap Alternative Route Chips inside the Bar as well as clickable on the Map */}
+          {(altCandidates.length > 0 || loadingAlts) && selectedLegDetail.mode === 'snap' && (
+            <div className="alt-route-chips-row" role="group" aria-label="替代建議路線">
+              <span className="alt-chips-label">
+                <GitBranch size={12} />
+                {loadingAlts ? '計算替代路線...' : '一鍵換線：'}
+              </span>
+              {altCandidates.map((cand) => (
+                <button
+                  key={cand.id}
+                  type="button"
+                  className="alt-route-chip-btn"
+                  onClick={() => onSetLegWaypoints(selectedLegDetail.legKey, cand.anchorWaypoints)}
+                >
+                  {cand.label} ({cand.distanceKm.toFixed(2)}km)
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="sel-actions">
             <button
               type="button"
-              className="sel-btn primary"
+              className="sel-btn"
               onClick={() => onToggleLegMode(selectedLegDetail.legKey)}
             >
               {selectedLegDetail.mode === 'snap' ? '改為直線越野' : '改為路徑自動貼合'}
@@ -1010,12 +1411,12 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
               </button>
             )}
             <button
+              id="finish-leg-reroute-btn"
               type="button"
-              className="sel-close"
+              className="sel-btn primary"
               onClick={() => setSelection(null)}
-              aria-label="關閉"
             >
-              <X size={14} />
+              <Check size={13} /> 完成
             </button>
           </div>
         </div>
@@ -1105,8 +1506,56 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
       <div ref={containerRef} id="ib20000-map-canvas" className="map-container-inner" />
 
-      {/* Main-Thread Crisp White-Haloed Deep-Purple (#6d28d9) SVG Route Polyline Overlay */}
+      {/* Main-Thread Crisp SVG Route Overlay:
+          1) 2-3 Grey Alternative Candidate Routes (when a leg is selected)
+          2) White-Haloed Deep-Purple (#6d28d9) Active Route Legs (with desktop hover-drag!)
+          3) Live Rubber-Band + Lifted Touch Crosshair during active drag */}
       <svg className="map-route-svg-overlay" aria-hidden="true">
+        {/* Layer 1: 2-3 Grey Candidate Alternative Routes (1-tap to switch!) */}
+        {selection?.kind === 'leg' &&
+          projectedAltRoutes.map(({ candidate, d }) => (
+            <g key={candidate.id} className="alt-candidate-svg-group">
+              <path
+                d={d}
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth={7.4}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                opacity={0.9}
+                style={{ pointerEvents: 'none' }}
+              />
+              <path
+                d={d}
+                fill="none"
+                stroke="#475569"
+                strokeWidth={3.9}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="8 6"
+                style={{ pointerEvents: 'none' }}
+              />
+              <path
+                d={d}
+                fill="none"
+                stroke="transparent"
+                strokeWidth={24}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="alt-route-hit-target"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  suppressNextMapClickRef.current = true;
+                  window.setTimeout(() => {
+                    suppressNextMapClickRef.current = false;
+                  }, 100);
+                  onSetLegWaypoints(selection.legKey, candidate.anchorWaypoints);
+                }}
+              />
+            </g>
+          ))}
+
+        {/* Layer 2: Active Deep-Purple Route Legs */}
         {projectedLegs.map((leg) => {
           const isLegSelected = selection?.kind === 'leg' && selection.legKey === leg.legKey;
           const isLegHovered = hoveredLeg?.legKey === leg.legKey;
@@ -1115,41 +1564,69 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
           return (
             <g key={leg.legKey}>
-              {/* Wide transparent touch/hover/click hit target */}
+              {/* Wide hit target supporting:
+                  - Desktop mouse hover ghost dot + direct mouse drag-to-reroute!
+                  - Mobile tap to select leg (without blocking 1-finger map pan!) */}
               <path
                 d={leg.d}
                 fill="none"
                 stroke="transparent"
-                strokeWidth={22}
+                strokeWidth={24}
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 className="route-leg-hit-target"
-                onMouseEnter={() =>
-                  setHoveredLeg({
+                onPointerMove={(e) => {
+                  if (e.pointerType !== 'mouse' || activeDrag || !containerRef.current) return;
+                  const rect = containerRef.current.getBoundingClientRect();
+                  const near = nearestPointOnScreenPolyline(
+                    e.clientX - rect.left,
+                    e.clientY - rect.top,
+                    leg.screenPts
+                  );
+                  if (near) {
+                    setHoveredLeg({
+                      legKey: leg.legKey,
+                      fromIdx: leg.fromIdx,
+                      toIdx: leg.toIdx,
+                      ghostX: near.x,
+                      ghostY: near.y,
+                    });
+                  }
+                }}
+                onPointerLeave={(e) => {
+                  if (e.pointerType !== 'mouse') return;
+                  setHoveredLeg((prev) => (prev?.legKey === leg.legKey ? null : prev));
+                }}
+                onPointerDown={(e) => {
+                  // Desktop mouse: allow direct click-or-drag anywhere along the purple line!
+                  if (e.pointerType !== 'mouse' || e.button !== 0) return;
+                  if (!mapRef.current || !containerRef.current) return;
+                  e.stopPropagation();
+                  e.preventDefault();
+                  const rect = containerRef.current.getBoundingClientRect();
+                  const ll = mapRef.current.unproject([
+                    e.clientX - rect.left,
+                    e.clientY - rect.top,
+                  ]);
+                  const span = resolveSpanForLeg(leg.legKey, ll.lng, ll.lat);
+                  if (!span) return;
+                  beginReroutePointerDrag({
+                    clientX: e.clientX,
+                    clientY: e.clientY,
+                    pointerType: 'mouse',
                     legKey: leg.legKey,
                     fromIdx: leg.fromIdx,
                     toIdx: leg.toIdx,
-                  })
-                }
-                onMouseLeave={() =>
-                  setHoveredLeg((prev) => (prev?.legKey === leg.legKey ? null : prev))
-                }
+                    insertIndex: span.insertIndex,
+                    fromLngLat: span.fromLngLat,
+                    toLngLat: span.toLngLat,
+                    selectLegIfTap: true,
+                  });
+                }}
                 onClick={(e) => {
+                  // Mobile touch tap (or keyboard/synthetic click): select leg to reveal grey alternatives + drag handle!
                   e.stopPropagation();
-                  // If user is in "+ 繞道點" tool and clicks directly on a route leg, insert waypoint at that click coordinate!
-                  if (toolRef.current === 'add-wp' && mapRef.current && containerRef.current) {
-                    const rect = containerRef.current.getBoundingClientRect();
-                    const ll = mapRef.current.unproject([
-                      e.clientX - rect.left,
-                      e.clientY - rect.top,
-                    ]);
-                    suppressNextMapClickRef.current = true;
-                    window.setTimeout(() => {
-                      suppressNextMapClickRef.current = false;
-                    }, 100);
-                    handleSmartInsertWaypoint(ll.lng, ll.lat);
-                    return;
-                  }
+                  if (suppressNextMapClickRef.current) return;
                   suppressNextMapClickRef.current = true;
                   window.setTimeout(() => {
                     suppressNextMapClickRef.current = false;
@@ -1172,12 +1649,12 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
                   strokeWidth={isLegSelected ? 12 : 10}
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  opacity={0.85}
+                  opacity={0.86}
                   style={{ pointerEvents: 'none' }}
                 />
               )}
 
-              {/* High-contrast white halo so route stands out cleanly against iB20000 roads, contours & MGRS grid */}
+              {/* High-contrast white halo */}
               <path
                 d={leg.d}
                 fill="none"
@@ -1189,10 +1666,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
                 style={{ pointerEvents: 'none' }}
               />
 
-              {/* Route Stroke:
-                  1) Snapped path: solid deep purple (#6d28d9)
-                  2) Manual 直線越野: dashed deep purple (#6d28d9, 10 6)
-                  3) Failed auto-snap fallback: alternating dotted purple-amber (#6d28d9 + #d97706) */}
+              {/* Route Stroke */}
               {leg.snapFallback ? (
                 <>
                   <path
@@ -1232,7 +1706,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
                 />
               )}
 
-              {/* Directional Chevron Arrows along the leg */}
+              {/* Directional Chevron Arrows */}
               {leg.arrowTransforms.map((tr, ai) => (
                 <g key={ai} transform={tr} style={{ pointerEvents: 'none' }}>
                   <polygon
@@ -1247,7 +1721,139 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
             </g>
           );
         })}
+
+        {/* Desktop Hover Ghost Dot (follows cursor along hovered leg, disappears immediately when cursor leaves!) */}
+        {hoveredLeg && !activeDrag && (
+          <g
+            transform={`translate(${hoveredLeg.ghostX.toFixed(1)}, ${hoveredLeg.ghostY.toFixed(1)})`}
+            style={{ pointerEvents: 'none' }}
+          >
+            <circle r={8} fill="#ffffff" stroke="#6d28d9" strokeWidth={3} />
+            <circle r={2.5} fill="#6d28d9" />
+          </g>
+        )}
+
+        {/* Layer 3: Live Rubber-Band & Lifted Mobile Crosshair during active drag */}
+        {activeDrag && activeDragRubberBandD && (
+          <g style={{ pointerEvents: 'none' }}>
+            <path
+              d={activeDragRubberBandD}
+              fill="none"
+              stroke="#ffffff"
+              strokeWidth={6}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={0.9}
+            />
+            <path
+              d={activeDragRubberBandD}
+              fill="none"
+              stroke="#6d28d9"
+              strokeWidth={3.2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeDasharray="6 5"
+            />
+
+            {/* When dragging via touch, show stem from fingertip up to lifted precision crosshair above thumb! */}
+            {activeDrag.pointerType === 'touch' && (
+              <>
+                <circle
+                  cx={activeDrag.fingerPt.x}
+                  cy={activeDrag.fingerPt.y}
+                  r={15}
+                  fill="rgba(109, 40, 217, 0.16)"
+                  stroke="#6d28d9"
+                  strokeWidth={1.5}
+                  strokeDasharray="3 3"
+                />
+                <line
+                  x1={activeDrag.fingerPt.x}
+                  y1={activeDrag.fingerPt.y - 12}
+                  x2={activeDrag.targetPt.x}
+                  y2={activeDrag.targetPt.y + 12}
+                  stroke="#6d28d9"
+                  strokeWidth={2}
+                />
+              </>
+            )}
+
+            {/* Precision Target Reticle at targetPt */}
+            <g
+              transform={`translate(${activeDrag.targetPt.x.toFixed(1)}, ${activeDrag.targetPt.y.toFixed(1)})`}
+            >
+              <circle r={13} fill="rgba(255, 255, 255, 0.88)" stroke="#6d28d9" strokeWidth={2.5} />
+              <line x1={-18} y1={0} x2={-6} y2={0} stroke="#6d28d9" strokeWidth={2.2} />
+              <line x1={6} y1={0} x2={18} y2={0} stroke="#6d28d9" strokeWidth={2.2} />
+              <line x1={0} y1={-18} x2={0} y2={-6} stroke="#6d28d9" strokeWidth={2.2} />
+              <line x1={0} y1={6} x2={0} y2={18} stroke="#6d28d9" strokeWidth={2.2} />
+              <circle r={3} fill="#dc2626" />
+            </g>
+          </g>
+        )}
       </svg>
+
+      {/* On-Map 1-Tap Grey Alternative Route Pills (shown ONLY when a leg is selected) */}
+      {selection?.kind === 'leg' &&
+        projectedAltRoutes.map(({ candidate, labelPt }) =>
+          labelPt ? (
+            <button
+              key={`pill-${candidate.id}`}
+              type="button"
+              className="alt-route-map-pill"
+              style={{
+                left: `${labelPt.x}px`,
+                top: `${labelPt.y}px`,
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                suppressNextMapClickRef.current = true;
+                window.setTimeout(() => {
+                  suppressNextMapClickRef.current = false;
+                }, 100);
+                onSetLegWaypoints(selection.legKey, candidate.anchorWaypoints);
+              }}
+              title={`點擊改走 ${candidate.label} (${candidate.distanceKm.toFixed(2)} km)`}
+            >
+              {candidate.label} · {candidate.distanceKm.toFixed(2)}km
+            </button>
+          ) : null
+        )}
+
+      {/* Thumb-Sized Touch Drag Handle(s) — rendered ONLY on the currently selected leg! */}
+      {selection?.kind === 'leg' &&
+        selectedLegHandles.map((h) => (
+          <button
+            key={h.key}
+            type="button"
+            className="selected-leg-drag-handle"
+            style={{
+              left: `${h.x}px`,
+              top: `${h.y}px`,
+            }}
+            title="按住並拖曳此圓掣至其他山徑即可改道（手機拖曳時準星會自動浮於手指上方）"
+            aria-label="拖曳改道控制掣"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              beginReroutePointerDrag({
+                clientX: e.clientX,
+                clientY: e.clientY,
+                pointerType: e.pointerType || 'touch',
+                legKey: h.legKey,
+                fromIdx: selection.fromIdx,
+                toIdx: selection.toIdx,
+                insertIndex: h.insertIndex,
+                fromLngLat: h.fromLngLat,
+                toLngLat: h.toLngLat,
+                selectLegIfTap: false,
+              });
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Move size={13} />
+          </button>
+        ))}
 
       {/* Automatic Warning Badge ONLY when a leg failed to snap to any connected trail/road */}
       {fallbackWarningLegs.map((leg) =>
@@ -1269,7 +1875,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
                 toIdx: leg.toIdx,
               });
             }}
-            title="未能找到相連山徑或道路，已暫以直線計算；可按上方「+ 繞道點」引導路線"
+            title="未能找到相連山徑或道路，已暫以直線計算；點擊後可拖曳改道"
           >
             <AlertTriangle size={12} />
             <span>{leg.label} 未接通路徑(直線)</span>

@@ -422,7 +422,105 @@ textarea {
 
 .route-leg-hit-target {
   pointer-events: stroke;
+  cursor: grab;
+}
+
+.route-leg-hit-target:active {
+  cursor: grabbing;
+}
+
+.alt-route-hit-target {
+  pointer-events: stroke;
   cursor: pointer;
+}
+
+.alt-route-map-pill {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1.5px solid #475569;
+  background: rgba(255, 255, 255, 0.96);
+  color: #1e293b;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.alt-route-map-pill:hover {
+  background: #ede9fe;
+  border-color: #6d28d9;
+  color: #5b21b6;
+  transform: translate(-50%, -50%) scale(1.05);
+}
+
+.selected-leg-drag-handle {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  z-index: 9;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 2.5px solid #6d28d9;
+  background: #ffffff;
+  color: #6d28d9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 0 0 4px rgba(250, 204, 21, 0.55), 0 3px 10px rgba(0, 0, 0, 0.35);
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+  padding: 0;
+}
+
+.selected-leg-drag-handle:active {
+  cursor: grabbing;
+  transform: translate(-50%, -50%) scale(1.1);
+}
+
+.alt-route-chips-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  width: 100%;
+  padding-top: 2px;
+}
+
+.alt-chips-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #c4b5fd;
+}
+
+.alt-route-chip-btn {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(196, 181, 253, 0.55);
+  background: rgba(109, 40, 217, 0.35);
+  color: #f5f3ff;
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.alt-route-chip-btn:hover {
+  background: #7c3aed;
+  border-color: #ddd6fe;
 }
 
 /* Automatic warning badge shown ONLY on legs that could not snap to any connected trail/road */

@@ -52,6 +52,14 @@ export interface VectorShardData {
   lines: RawLinearFeature[];
 }
 
+export interface AlternativeRouteCandidate {
+  id: string;
+  label: string;
+  geometry: [number, number][]; // WGS84 [lng, lat][]
+  distanceKm: number;
+  anchorWaypoints: [number, number][]; // WGS84 [lng, lat][] anchor points that reproduce this route
+}
+
 interface DecodedDtmTile {
   width: number;
   height: number;
@@ -551,19 +559,17 @@ class HksarSpatialEngine {
     }
   }
 
-  /**
-   * Routes a single sub-segment from [lng1, lat1] to [lng2, lat2] using equal-weight A* Snap-to-Trail/Road,
-   * returning both the geometry and whether auto-snap had to fall back to a straight line.
-   */
-  public async routeSegmentWithStatus(
+  private async runPenaltyAStar(
     from: [number, number],
     to: [number, number],
-    snapToTrail: boolean
-  ): Promise<{ path: [number, number][]; snapFallback: boolean }> {
-    if (!snapToTrail) {
-      return { path: [from, to], snapFallback: false };
-    }
-
+    edgePenalties?: Map<number, number>
+  ): Promise<{
+    path: [number, number][];
+    hk80Path: [number, number][];
+    chainEdges: Array<{ edgeIdx: number; len: number }>;
+    totalLenM: number;
+    snapFallback: boolean;
+  }> {
     const [e1, n1] = lngLatToHk80(from[0], from[1]);
     const [e2, n2] = lngLatToHk80(to[0], to[1]);
     await this.ensureBboxLoaded(
@@ -573,14 +579,30 @@ class HksarSpatialEngine {
       Math.max(n1, n2)
     );
 
+    const polyLen = (pts: [number, number][]) => {
+      let d = 0;
+      for (let i = 1; i < pts.length; i++) {
+        d += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      }
+      return d;
+    };
+
     const snapStart = this.findNearestEdgeProjection(e1, n1, 300);
     const snapEnd = this.findNearestEdgeProjection(e2, n2, 300);
     if (!snapStart || !snapEnd) {
-      return { path: [from, to], snapFallback: true };
+      return {
+        path: [from, to],
+        hk80Path: [
+          [e1, n1],
+          [e2, n2],
+        ],
+        chainEdges: [],
+        totalLenM: Math.hypot(e2 - e1, n2 - n1),
+        snapFallback: true,
+      };
     }
 
-    // Same edge shortcut!
-    if (snapStart.edgeIdx === snapEnd.edgeIdx) {
+    if (snapStart.edgeIdx === snapEnd.edgeIdx && !edgePenalties) {
       const edge = this.edges[snapStart.edgeIdx];
       const sub = this.sliceEdgePolyline(
         edge.pts,
@@ -589,13 +611,16 @@ class HksarSpatialEngine {
         snapEnd.segIdx,
         snapEnd.t
       );
+      const subLen = polyLen(sub);
       return {
         path: [from, ...sub.map((p) => hk80ToLngLat(p[0], p[1])), to],
+        hk80Path: sub,
+        chainEdges: [{ edgeIdx: snapStart.edgeIdx, len: subLen }],
+        totalLenM: subLen,
         snapFallback: false,
       };
     }
 
-    // Run A* from both endpoints of snapStart.edge to both endpoints of snapEnd.edge
     const startEdge = this.edges[snapStart.edgeIdx];
     const endEdge = this.edges[snapEnd.edgeIdx];
 
@@ -627,14 +652,6 @@ class HksarSpatialEngine {
       snapEnd.segIdx,
       snapEnd.t
     );
-
-    const polyLen = (pts: [number, number][]) => {
-      let d = 0;
-      for (let i = 1; i < pts.length; i++) {
-        d += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-      }
-      return d;
-    };
 
     const gScore = new Map<string, number>();
     const prev = new Map<string, { parent: string; edgeIdx: number; forward: boolean }>();
@@ -684,21 +701,23 @@ class HksarSpatialEngine {
       }
     };
 
-    const lenStartU = polyLen(startPtsToU);
-    const lenStartV = polyLen(startPtsToV);
+    const startMult = edgePenalties?.get(snapStart.edgeIdx) ?? 1.0;
+    const lenStartU = polyLen(startPtsToU) * startMult;
+    const lenStartV = polyLen(startPtsToV) * startMult;
     seedStart(startEdge.u, lenStartU);
     seedStart(startEdge.v, lenStartV);
 
-    const lenEndU = polyLen(endPtsFromU);
-    const lenEndV = polyLen(endPtsFromV);
+    const endMult = edgePenalties?.get(snapEnd.edgeIdx) ?? 1.0;
+    const lenEndU = polyLen(endPtsFromU) * endMult;
+    const lenEndV = polyLen(endPtsFromV) * endMult;
     const goals = new Set([endEdge.u, endEdge.v]);
     const reachedGoals = new Set<string>();
 
     const directDist = Math.hypot(e2 - e1, n2 - n1);
-    const maxSearchCost = Math.max(16000, directDist * 14);
+    const maxSearchCost = Math.max(24000, directDist * (edgePenalties ? 28 : 14));
     let expansions = 0;
 
-    while (heap.length > 0 && expansions < 90000) {
+    while (heap.length > 0 && expansions < 95000) {
       const cur = popHeap();
       expansions++;
       const curG = gScore.get(cur.node) ?? Infinity;
@@ -713,7 +732,8 @@ class HksarSpatialEngine {
       const neighbors = this.adj.get(cur.node);
       if (!neighbors) continue;
       for (const nb of neighbors) {
-        const tentative = curG + nb.cost;
+        const mult = edgePenalties?.get(nb.edgeIdx) ?? 1.0;
+        const tentative = curG + nb.cost * mult;
         if (tentative < (gScore.get(nb.to) ?? Infinity)) {
           gScore.set(nb.to, tentative);
           prev.set(nb.to, { parent: cur.node, edgeIdx: nb.edgeIdx, forward: nb.forward });
@@ -725,27 +745,40 @@ class HksarSpatialEngine {
     const totalU = (gScore.get(endEdge.u) ?? Infinity) + lenEndU;
     const totalV = (gScore.get(endEdge.v) ?? Infinity) + lenEndV;
     if (!Number.isFinite(totalU) && !Number.isFinite(totalV)) {
-      return { path: [from, to], snapFallback: true };
+      return {
+        path: [from, to],
+        hk80Path: [
+          [e1, n1],
+          [e2, n2],
+        ],
+        chainEdges: [],
+        totalLenM: directDist,
+        snapFallback: true,
+      };
     }
 
     const bestGoal = totalU <= totalV ? endEdge.u : endEdge.v;
     const endTail = bestGoal === endEdge.u ? endPtsFromU : endPtsFromV;
 
-    const chainEdges: Array<{ edgeIdx: number; forward: boolean }> = [];
+    const rawChain: Array<{ edgeIdx: number; forward: boolean; len: number }> = [];
     let cursor = bestGoal;
     let safety = 0;
     while (prev.has(cursor) && safety < 10000) {
       safety++;
       const step = prev.get(cursor)!;
-      chainEdges.push({ edgeIdx: step.edgeIdx, forward: step.forward });
+      rawChain.push({
+        edgeIdx: step.edgeIdx,
+        forward: step.forward,
+        len: this.edges[step.edgeIdx]?.len ?? 1,
+      });
       cursor = step.parent;
     }
-    chainEdges.reverse();
+    rawChain.reverse();
 
     const startLead = cursor === startEdge.u ? startPtsToU : startPtsToV;
     const hk80Path: [number, number][] = [...startLead];
 
-    for (const step of chainEdges) {
+    for (const step of rawChain) {
       const ePts = this.edges[step.edgeIdx].pts;
       const ordered = step.forward ? ePts : [...ePts].reverse();
       for (let i = 1; i < ordered.length; i++) {
@@ -761,7 +794,30 @@ class HksarSpatialEngine {
       wgsPath.push(hk80ToLngLat(pt[0], pt[1]));
     }
     wgsPath.push(to);
-    return { path: wgsPath, snapFallback: false };
+
+    return {
+      path: wgsPath,
+      hk80Path,
+      chainEdges: rawChain.map((c) => ({ edgeIdx: c.edgeIdx, len: c.len })),
+      totalLenM: polyLen(hk80Path),
+      snapFallback: false,
+    };
+  }
+
+  /**
+   * Routes a single sub-segment from [lng1, lat1] to [lng2, lat2] using equal-weight A* Snap-to-Trail/Road,
+   * returning both the geometry and whether auto-snap had to fall back to a straight line.
+   */
+  public async routeSegmentWithStatus(
+    from: [number, number],
+    to: [number, number],
+    snapToTrail: boolean
+  ): Promise<{ path: [number, number][]; snapFallback: boolean }> {
+    if (!snapToTrail) {
+      return { path: [from, to], snapFallback: false };
+    }
+    const res = await this.runPenaltyAStar(from, to);
+    return { path: res.path, snapFallback: res.snapFallback };
   }
 
   public async routeSegment(
@@ -771,6 +827,159 @@ class HksarSpatialEngine {
   ): Promise<[number, number][]> {
     const res = await this.routeSegmentWithStatus(from, to, snapToTrail);
     return res.path;
+  }
+
+  /**
+   * Computes up to 3 genuinely distinct alternative walking/trail candidate routes between `from` and `to`
+   * so mobile & desktop users can tap a grey candidate route to reroute in 1 touch without placing waypoints.
+   */
+  public async findAlternativeRoutes(
+    from: [number, number],
+    to: [number, number],
+    currentGeometryWgs84: [number, number][],
+    hasExistingWaypoints: boolean
+  ): Promise<AlternativeRouteCandidate[]> {
+    const p0 = await this.runPenaltyAStar(from, to);
+    if (p0.snapFallback || p0.hk80Path.length < 2) {
+      return [];
+    }
+
+    const ptToPolyDist = (pt: [number, number], poly: [number, number][]): number => {
+      let bestSq = Infinity;
+      for (let i = 0; i < poly.length - 1; i++) {
+        const ax = poly[i][0];
+        const ay = poly[i][1];
+        const bx = poly[i + 1][0];
+        const by = poly[i + 1][1];
+        const vx = bx - ax;
+        const vy = by - ay;
+        const l2 = vx * vx + vy * vy;
+        const t =
+          l2 > 1e-4 ? Math.max(0, Math.min(1, ((pt[0] - ax) * vx + (pt[1] - ay) * vy) / l2)) : 0;
+        const dx = pt[0] - (ax + t * vx);
+        const dy = pt[1] - (ay + t * vy);
+        const dSq = dx * dx + dy * dy;
+        if (dSq < bestSq) bestSq = dSq;
+      }
+      return Math.sqrt(bestSq);
+    };
+
+    const isGeometricallyDistinct = (
+      candHk80: [number, number][],
+      refs: [number, number][][]
+    ): boolean => {
+      for (const ref of refs) {
+        if (ref.length < 2) continue;
+        let divergentLen = 0;
+        let totalLen = 0;
+        let maxSep = 0;
+        for (let i = 1; i < candHk80.length; i++) {
+          const segL = Math.hypot(
+            candHk80[i][0] - candHk80[i - 1][0],
+            candHk80[i][1] - candHk80[i - 1][1]
+          );
+          totalLen += segL;
+          const mid: [number, number] = [
+            (candHk80[i][0] + candHk80[i - 1][0]) / 2,
+            (candHk80[i][1] + candHk80[i - 1][1]) / 2,
+          ];
+          const sep = ptToPolyDist(mid, ref);
+          if (sep > maxSep) maxSep = sep;
+          if (sep > 34) divergentLen += segL;
+        }
+        if (maxSep < 52 || divergentLen / Math.max(1, totalLen) < 0.18) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const extractAnchorWaypoints = (
+      candHk80: [number, number][],
+      baseHk80: [number, number][]
+    ): [number, number][] => {
+      const divergentPts: [number, number][] = [];
+      for (let i = 1; i < candHk80.length - 1; i++) {
+        if (ptToPolyDist(candHk80[i], baseHk80) > 26) {
+          divergentPts.push(candHk80[i]);
+        }
+      }
+      const pool = divergentPts.length >= 3 ? divergentPts : candHk80;
+      if (pool.length === 0) return [];
+
+      let divLen = 0;
+      for (let i = 1; i < pool.length; i++) {
+        divLen += Math.hypot(pool[i][0] - pool[i - 1][0], pool[i][1] - pool[i - 1][1]);
+      }
+
+      const fractions =
+        divLen > 1600 ? [0.22, 0.5, 0.78] : divLen > 420 ? [0.32, 0.68] : [0.5];
+      const anchors: [number, number][] = [];
+      for (const f of fractions) {
+        const idx = Math.min(pool.length - 1, Math.max(0, Math.floor(pool.length * f)));
+        anchors.push(hk80ToLngLat(pool[idx][0], pool[idx][1]));
+      }
+      return anchors;
+    };
+
+    const curHk80 =
+      currentGeometryWgs84.length >= 2
+        ? currentGeometryWgs84.map(([lng, lat]) => lngLatToHk80(lng, lat))
+        : p0.hk80Path;
+
+    const acceptedRefs: [number, number][][] = [curHk80];
+    const results: AlternativeRouteCandidate[] = [];
+
+    // If the leg currently has detour waypoints, offer the clean 0-waypoint shortest route first if distinct!
+    if (hasExistingWaypoints && isGeometricallyDistinct(p0.hk80Path, acceptedRefs)) {
+      acceptedRefs.push(p0.hk80Path);
+      results.push({
+        id: 'alt-shortest',
+        label: '最短原線',
+        geometry: p0.path,
+        distanceKm: Math.round((p0.totalLenM / 1000) * 100) / 100,
+        anchorWaypoints: [],
+      });
+    } else if (!hasExistingWaypoints) {
+      acceptedRefs.push(p0.hk80Path);
+    }
+
+    const penalties = new Map<number, number>();
+    const discoveredChains: Array<Array<{ edgeIdx: number; len: number }>> = [p0.chainEdges];
+    const labels = ['路線 B', '路線 C', '路線 D'];
+
+    for (const mult of [2.5, 3.5, 5.0, 7.0]) {
+      if (results.length >= 3) break;
+      const latestChain = discoveredChains[discoveredChains.length - 1];
+      const chainTotal = latestChain.reduce((acc, c) => acc + c.len, 0);
+      let acc = 0;
+      for (const step of latestChain) {
+        if (chainTotal * 0.08 <= acc && acc <= chainTotal * 0.92) {
+          penalties.set(step.edgeIdx, Math.max(penalties.get(step.edgeIdx) ?? 1.0, mult));
+        }
+        acc += step.len;
+      }
+
+      const cand = await this.runPenaltyAStar(from, to, penalties);
+      if (cand.snapFallback || cand.totalLenM > Math.max(p0.totalLenM * 2.5, p0.totalLenM + 2200)) {
+        continue;
+      }
+      discoveredChains.push(cand.chainEdges);
+
+      if (isGeometricallyDistinct(cand.hk80Path, acceptedRefs)) {
+        acceptedRefs.push(cand.hk80Path);
+        const label = labels[results.length] || `替代 ${results.length + 1}`;
+        results.push({
+          id: `alt-${results.length + 1}`,
+          label,
+          geometry: cand.path,
+          distanceKm: Math.round((cand.totalLenM / 1000) * 100) / 100,
+          anchorWaypoints: extractAnchorWaypoints(cand.hk80Path, p0.hk80Path),
+        });
+      }
+    }
+
+    return results;
   }
 
   /**

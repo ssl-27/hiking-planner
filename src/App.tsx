@@ -27,7 +27,7 @@ import { RouteChartPanel } from './components/RouteChartPanel';
 import { downloadPlannerA4Pdf } from './lib/exportPdf';
 import { downloadRouteChartXlsx, exportToGoogleSheetsInDrive } from './lib/exportSpreadsheet';
 import { fetchHkoDayInfo, findNearestTideStation, HKO_TIDE_STATIONS } from './lib/hko';
-import { lngLatToHk80, lngLatToMgrs8, mgrsToLngLat } from './lib/mgrs';
+import { lngLatToMgrs8, mgrsToLngLat } from './lib/mgrs';
 import {
   computeDayRoute,
   getLegKey,
@@ -420,41 +420,22 @@ export function App() {
     showToast('已清空本日路線（可按地圖上方「復原」還原）。');
   }, [recordUndoSnapshot, updateActiveDay, showToast]);
 
-  const handleInsertWaypointOnNearestLeg = useCallback(
-    (lng: number, lat: number) => {
+  const handleSetLegWaypoints = useCallback(
+    (legKey: string, coords: [number, number][]) => {
       recordUndoSnapshot();
       updateActiveDay((d) => {
-        if (d.checkpoints.length < 2) return d;
-        const [pe, pn] = lngLatToHk80(lng, lat);
-        let bestIdx = d.checkpoints.length - 2;
-        let bestDist = Infinity;
-
-        for (let i = 0; i < d.checkpoints.length - 1; i++) {
-          const [ae, an] = lngLatToHk80(d.checkpoints[i].lng, d.checkpoints[i].lat);
-          const [be, bn] = lngLatToHk80(d.checkpoints[i + 1].lng, d.checkpoints[i + 1].lat);
-          const vx = be - ae,
-            vy = bn - an;
-          const l2 = vx * vx + vy * vy;
-          const t = l2 > 1 ? Math.max(0, Math.min(1, ((pe - ae) * vx + (pn - an) * vy) / l2)) : 0;
-          const dist = Math.hypot(pe - (ae + t * vx), pn - (an + t * vy));
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestIdx = i;
-          }
-        }
-
-        const key = getLegKey(d.checkpoints[bestIdx].id, d.checkpoints[bestIdx + 1].id);
-        const existing = d.legs[key] || { mode: 'snap', waypoints: [] };
+        const now = Date.now();
         return {
           ...d,
           legs: {
             ...d.legs,
-            [key]: {
-              ...existing,
-              waypoints: [
-                ...existing.waypoints,
-                { id: `wp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, lng, lat },
-              ],
+            [legKey]: {
+              mode: 'snap',
+              waypoints: coords.map(([lng, lat], idx) => ({
+                id: `wp-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+                lng,
+                lat,
+              })),
             },
           },
         };
@@ -1048,8 +1029,8 @@ export function App() {
             onInsertCheckpointAfter={handleInsertCheckpointAfter}
             onMoveCheckpoint={handleMoveCheckpoint}
             onDeleteCheckpoint={handleDeleteCheckpoint}
-            onInsertWaypointOnNearestLeg={handleInsertWaypointOnNearestLeg}
             onInsertWaypointAt={handleInsertWaypointAt}
+            onSetLegWaypoints={handleSetLegWaypoints}
             onMoveWaypoint={handleMoveWaypoint}
             onDeleteWaypoint={handleDeleteWaypoint}
             onPromoteWaypointToCheckpoint={handlePromoteWaypointToCheckpoint}
